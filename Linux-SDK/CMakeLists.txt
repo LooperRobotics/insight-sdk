@@ -10,8 +10,19 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE "Release" CACHE STRING "Build type" FORCE)
 endif()
 
+option(INSIGHT9_BUILD_EXAMPLES "Build example and pointcloud_example (needs OpenCV)" ON)
+
 find_package(Threads REQUIRED)
-find_package(OpenCV REQUIRED)
+
+set(INSIGHT9_EXAMPLES OFF)
+if(INSIGHT9_BUILD_EXAMPLES)
+    find_package(OpenCV QUIET)
+    if(OpenCV_FOUND)
+        set(INSIGHT9_EXAMPLES ON)
+    else()
+        message(WARNING "OpenCV not found: building libinsight9 only, examples skipped")
+    endif()
+endif()
 
 add_compile_options(-Wall -Wextra -fPIC)
 
@@ -63,6 +74,7 @@ set_target_properties(insight9 PROPERTIES
     OUTPUT_NAME "insight9"
 )
 
+if(INSIGHT9_EXAMPLES)
 add_executable(example example.cpp)
 
 target_link_libraries(example PRIVATE
@@ -77,7 +89,7 @@ target_include_directories(example PRIVATE
 
 set_target_properties(example PROPERTIES
     BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}"
-    INSTALL_RPATH "\$ORIGIN"
+    INSTALL_RPATH "\$ORIGIN:\$ORIGIN/../lib"
 )
 
 # Point cloud API example: depth -> point cloud -> world frame -> global map.
@@ -95,17 +107,20 @@ target_include_directories(pointcloud_example PRIVATE
 
 set_target_properties(pointcloud_example PROPERTIES
     BUILD_RPATH "${CMAKE_CURRENT_BINARY_DIR}"
-    INSTALL_RPATH "\$ORIGIN"
+    INSTALL_RPATH "\$ORIGIN:\$ORIGIN/../lib"
 )
+
+install(TARGETS example pointcloud_example DESTINATION bin)
+endif()
 
 install(TARGETS insight9
     LIBRARY DESTINATION lib
 )
 
 install(FILES ${LIB_HEADERS} DESTINATION include)
-install(TARGETS example pointcloud_example DESTINATION bin)
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}")
+message(STATUS "Examples: ${INSIGHT9_EXAMPLES}")
 message(STATUS "C++ Standard: ${CMAKE_CXX_STANDARD}")
 message(STATUS "Install prefix: ${CMAKE_INSTALL_PREFIX}")
 message(STATUS "Fortify Source: disabled")

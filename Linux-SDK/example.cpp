@@ -1,6 +1,7 @@
 #include "Insight_9_receive.h"
 #include "example_log.hpp"
 #include "hid.h"
+#include "chroma_upsample.hpp"
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -111,6 +112,8 @@ static std::atomic<uint64_t> g_panel_seq{0};
 // Decoded panels + colorized aligned depth, written by worker threads and read
 // by the display thread. g_panel_lock guards this handoff.
 static std::mutex g_panel_lock;
+// Chroma upsampling for NV12/YUYV. 'c' cycles modes, 's' saves the full-res RGB frame.
+static std::atomic<int> g_chroma_mode{(int)ChromaMode::Guided};
 static cv::Mat g_panel[PANEL_COUNT];
 static cv::Mat g_aligned_color;   // aligned depth, colorized (RGB-sized, BGR)
 static cv::Mat g_aligned_mask;    // valid-pixel mask for the overlay (RGB-sized, 8U)
@@ -340,6 +343,33 @@ void my_vio_cb(float px, float py, float pz,
     if (want_print) print_hid_stats(&snap);
 }
 
+// Route a decoded BGR frame to its panel by camera id rather than by pixel
+// format: the stereo camera can also stream colour (YUYV/NV12/MJPEG on some
+// units), so a colour format does not mean "the RGB camera". Stereo frames are
+// always the two eyes stacked top-to-bottom and are split here into the
+// left/right panels. eye_h is the height of one eye; 0 means rows / 2.
+static void publish_frame(int cam_id, const cv::Mat &img, int eye_h = 0) {
+    if (img.empty()) return;
+    std::lock_guard<std::mutex> lk(g_panel_lock);
+    switch (cam_id) {
+        case INSIGHT9_CAM_GRAY: {
+            if (eye_h <= 0) eye_h = img.rows / 2;
+            if (eye_h <= 0 || 2 * eye_h > img.rows) return;
+            g_panel[PANEL_LEFT]  = img.rowRange(0, eye_h);
+            g_panel[PANEL_RIGHT] = img.rowRange(eye_h, 2 * eye_h);
+            break;
+        }
+        case INSIGHT9_CAM_RGB:
+            g_panel[PANEL_RGB] = img;
+            break;
+        case INSIGHT9_CAM_DEPTH:
+            g_panel[PANEL_DEPTH] = img;
+            break;
+        default:
+            break;
+    }
+}
+
 // Decode one raw frame into BGR panel(s); for depth, also align it to RGB and
 // build the colorized overlay. Runs on a per-camera worker thread.
 static void process_raw_frame(int cam_id, const raw_frame &rf) {
@@ -348,7 +378,7 @@ static void process_raw_frame(int cam_id, const raw_frame &rf) {
     int w = rf.width, h = rf.height;
 
     if (rf.fmt == V4L2_PIX_FMT_MJPEG) {
-        // RGB. Reject truncated frames: require SOI (FFD8) and an EOI (FFD9).
+        // Reject truncated frames: require SOI (FFD8) and an EOI (FFD9).
         // The EOI is not always the last two bytes - the firmware can pad the
         // payload - so scan back a little instead of testing only the tail.
         if (size < 4 || data[0] != 0xFF || data[1] != 0xD8) return;
@@ -373,24 +403,19 @@ static void process_raw_frame(int cam_id, const raw_frame &rf) {
         }
 
         cv::Mat rgb = cv::imdecode(buf, cv::IMREAD_COLOR);
-        if (!rgb.empty()) {
-            std::lock_guard<std::mutex> lk(g_panel_lock);
-            g_panel[PANEL_RGB] = rgb;
-        }
+        publish_frame(cam_id, rgb);
     } else if (rf.fmt == V4L2_PIX_FMT_GREY) {
-        // cam1 stereo grayscale: two eyes stacked vertically (final row = timestamps).
+        // Grayscale. On the stereo camera the two eyes are stacked vertically
+        // and the final row carries timestamps, hence eye_h = (h - 1) / 2.
         if (w > 0 && h > 0 && size >= (size_t)w * h) {
             int eye_h = (h - 1) / 2;
-            cv::Mat full(h, w, CV_8UC1, (void *)data);
-            cv::Mat left_bgr, right_bgr;
-            cv::cvtColor(full.rowRange(0, eye_h), left_bgr, cv::COLOR_GRAY2BGR);
-            cv::cvtColor(full.rowRange(eye_h, 2 * eye_h), right_bgr, cv::COLOR_GRAY2BGR);
-            std::lock_guard<std::mutex> lk(g_panel_lock);
-            g_panel[PANEL_LEFT] = left_bgr;
-            g_panel[PANEL_RIGHT] = right_bgr;
+            cv::Mat full(h, w, CV_8UC1, (void*)data);
+            cv::Mat bgr;
+            cv::cvtColor(full, bgr, cv::COLOR_GRAY2BGR);
+            publish_frame(cam_id, bgr, eye_h);
         }
     } else if (rf.fmt == V4L2_PIX_FMT_Z16) {
-        // cam2 depth: 16-bit; last 2 rows are metadata.
+        // Depth: 16-bit; last 2 rows are metadata.
         if (w <= 0 || h <= 0 || size < (size_t)w * h * 2) return;
         int valid_h = h - 2;
 
@@ -424,28 +449,22 @@ static void process_raw_frame(int cam_id, const raw_frame &rf) {
             }
         }
 
+        publish_frame(cam_id, depth_bgr);
         std::lock_guard<std::mutex> lk(g_panel_lock);
-        g_panel[PANEL_DEPTH] = depth_bgr;
         g_aligned_color = acolor;   // empty if calib/align unavailable
         g_aligned_mask = amask;
     } else if (rf.fmt == V4L2_PIX_FMT_YUYV) {
         if (w <= 0 || h <= 0 || size < (size_t)w * h * 2) return;
         
-        cv::Mat bgr;
-        cv::Mat yuyv_mat(h, w, CV_8UC2, (void*)data);
-        cv::cvtColor(yuyv_mat, bgr, cv::COLOR_YUV2BGR_YUYV);
+        cv::Mat bgr = yuyv_to_bgr(data, w, h, (ChromaMode)g_chroma_mode.load());
         
-        std::lock_guard<std::mutex> lk(g_panel_lock);
-        g_panel[PANEL_RGB] = bgr;
+        publish_frame(cam_id, bgr);
     } else if (rf.fmt == V4L2_PIX_FMT_NV12) {
         if (w <= 0 || h <= 0 || size < (size_t)w * h * 3 / 2) return;
         
-        cv::Mat bgr;
-        cv::Mat nv12_mat(h * 3 / 2, w, CV_8UC1, (void*)data);
-        cv::cvtColor(nv12_mat, bgr, cv::COLOR_YUV2BGR_NV12);
+        cv::Mat bgr = nv12_to_bgr(data, w, h, (ChromaMode)g_chroma_mode.load());
         
-        std::lock_guard<std::mutex> lk(g_panel_lock);
-        g_panel[PANEL_RGB] = bgr;
+        publish_frame(cam_id, bgr);
     } else if (rf.fmt == V4L2_PIX_FMT_Y8I) {
         if (w <= 0 || h <= 0 || size < (size_t)w * h * 2) return;
 
@@ -453,13 +472,12 @@ static void process_raw_frame(int cam_id, const raw_frame &rf) {
         std::vector<cv::Mat> channels(2);
         cv::split(interleaved, channels);
 
-        cv::Mat left_bgr, right_bgr;
-        cv::cvtColor(channels[0], left_bgr, cv::COLOR_GRAY2BGR);
-        cv::cvtColor(channels[1], right_bgr, cv::COLOR_GRAY2BGR);
-
-        std::lock_guard<std::mutex> lk(g_panel_lock);
-        g_panel[PANEL_LEFT] = left_bgr;
-        g_panel[PANEL_RIGHT] = right_bgr;
+        // Y8I interleaves the two eyes per pixel; stack them top-to-bottom
+        // like the other stereo formats and let publish_frame() split them.
+        cv::Mat stacked, bgr;
+        cv::vconcat(channels[0], channels[1], stacked);
+        cv::cvtColor(stacked, bgr, cv::COLOR_GRAY2BGR);
+        publish_frame(cam_id, bgr, h);
     }
 }
 
@@ -523,6 +541,10 @@ void* fps_switch_worker(void* arg) {
 static void print_usage(const char *prog) {
     printf("Usage: %s [-l]\n", prog);
     printf("  -l    also save the run log to example_YYYYMMDD_HHMMSS.log in the current directory\n");
+    printf("Keys in the viewer window:\n");
+    printf("  c     cycle chroma upsampling for NV12/YUYV: nearest -> bilinear -> guided (default)\n");
+    printf("  s     save the current full-resolution RGB frame as PNG\n");
+    printf("  q/Esc quit\n");
 }
 
 int main(int argc, char **argv) {
@@ -747,6 +769,23 @@ int main(int argc, char **argv) {
         int key = cv::waitKey(1);
         if (key == 'q' || key == 27) {
             keep_running = 0;
+        } else if (key == 'c') {
+            int m = (g_chroma_mode.load() + 1) % 3;
+            g_chroma_mode.store(m);
+            printf("Chroma upsampling: %s\n", chroma_mode_name((ChromaMode)m));
+            fflush(stdout);
+        } else if (key == 's' && !rgb.empty()) {
+            char path[128];
+            time_t t = time(NULL);
+            struct tm tmv;
+            localtime_r(&t, &tmv);
+            static const char *tag[] = {"nearest", "bilinear", "guided"};
+            snprintf(path, sizeof(path), "rgb_%04d%02d%02d_%02d%02d%02d_%s.png",
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                     tmv.tm_hour, tmv.tm_min, tmv.tm_sec, tag[g_chroma_mode.load()]);
+            if (cv::imwrite(path, rgb)) printf("Saved full-res RGB frame: %s\n", path);
+            else printf("Failed to save %s\n", path);
+            fflush(stdout);
         }
     }
 

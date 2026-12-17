@@ -402,8 +402,21 @@ static void process_raw_frame(int cam_id, const raw_frame &rf) {
             buf.assign(data, data + size);
         }
 
-        cv::Mat rgb = cv::imdecode(buf, cv::IMREAD_COLOR);
-        publish_frame(cam_id, rgb);
+        cv::Mat img = cv::imdecode(buf, cv::IMREAD_COLOR);
+        if (img.empty()) return;
+
+        if (cam_id == INSIGHT9_CAM_GRAY) {
+            // Stereo camera in MJPEG: the decoded image holds the left and
+            // right eyes stacked top-to-bottom. Split it in half (rows / 2
+            // floors, so an odd trailing timestamp row is dropped) and route
+            // the halves to the left/right panels.
+            int eye_h = img.rows / 2;
+            if (eye_h <= 0) return;
+            publish_frame(cam_id, img, eye_h);
+        } else {
+            // RGB camera (or any other single-image stream): show as is.
+            publish_frame(cam_id, img);
+        }
     } else if (rf.fmt == V4L2_PIX_FMT_GREY) {
         // Grayscale. On the stereo camera the two eyes are stacked vertically
         // and the final row carries timestamps, hence eye_h = (h - 1) / 2.

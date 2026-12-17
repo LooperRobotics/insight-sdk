@@ -761,6 +761,46 @@ static void unbind_all_cameras(void) {
     pthread_mutex_unlock(&g_bind_lock);
 }
 
+// The VideoControl interface a v4l2 node hangs off (its sysfs parent).
+static bool node_vc_parent(const char *dev, char out[MAX_PATH]) {
+    const char *base = strrchr(dev, '/');
+    base = base ? base + 1 : dev;
+    char path[MAX_PATH];
+    snprintf(path, sizeof(path), "/sys/class/video4linux/%s/device", base);
+    return realpath(path, out) != NULL;
+}
+
+// Probe every node once and fold in what the topology says.
+//
+// The stereo stream always shares the depth stream's VideoControl interface
+// (the RealSense-style composite: one VC, depth VS + stereo VS), while a
+// centre/RGB camera is its own function. A stereo node that only offers a
+// colour format - e.g. stacked MJPEG on Insight 3 builds without Y8I - would
+// otherwise be classified by format alone and claimed as the RGB camera. So
+// any non-depth video node on the depth node's VC also counts as gray; nodes
+// that already advertise Y8I/GREY are unaffected, and so is a unit without a
+// depth node.
+static void probe_uvc_nodes(char list[][MAX_PATH], int n, int *kinds, int *fams) {
+    char parents[10][MAX_PATH];
+    bool have_parent[10] = {false};
+    for (int i = 0; i < n; i++) {
+        CameraType t = TYPE_UNKNOWN;
+        fams[i] = 0;
+        kinds[i] = probe_uvc_node(list[i], &t, &fams[i]);
+        have_parent[i] = (kinds[i] == NODE_VIDEO) && node_vc_parent(list[i], parents[i]);
+    }
+    for (int i = 0; i < n; i++) {
+        if (!have_parent[i] || (fams[i] & FAM_DEPTH) || fams[i] == 0) continue;
+        for (int j = 0; j < n; j++) {
+            if (j != i && have_parent[j] && (fams[j] & FAM_DEPTH) &&
+                strcmp(parents[i], parents[j]) == 0) {
+                fams[i] |= FAM_GRAY;
+                break;
+            }
+        }
+    }
+}
+
 // Attach any not-yet-attached logical camera to a matching node.
 //
 // Replaces the old fixed index selection (video 0/2/4, metadata 1/3/5), which
@@ -778,6 +818,9 @@ static int try_bind_cameras(void) {
     int uvc_count = find_uvc_devices_by_vid_pid(VENDOR_ID, PRODUCT_ID, uvc_list, 10);
     if (uvc_count <= 0) return 0;
 
+    int kinds[10], node_fams[10];
+    probe_uvc_nodes(uvc_list, uvc_count, kinds, node_fams);
+
     int newly = 0;
     pthread_mutex_lock(&g_bind_lock);
 
@@ -791,9 +834,8 @@ static int try_bind_cameras(void) {
     // stream stays reachable there as an alternate format.
     for (int pass = 0; pass < 2; pass++) {
         for (int i = 0; i < uvc_count; i++) {
-            CameraType t = TYPE_UNKNOWN;
-            int fams = 0;
-            if (probe_uvc_node(uvc_list[i], &t, &fams) != NODE_VIDEO) continue;
+            if (kinds[i] != NODE_VIDEO) continue;
+            const int fams = node_fams[i];
             if (fams == 0) {
                 if (pass == 0)
                     fprintf(stderr, "[SDK][WARN] %s: unrecognised stream type, skipped\n",
@@ -920,10 +962,11 @@ static int refresh_video_device_path(int cam_id) {
     // claimed for colour, and requiring exact equality would leave the camera
     // stuck on a stale path after a re-enumeration.
     const int want_fam = (cam_id == 0) ? FAM_DEPTH : (cam_id == 1) ? FAM_GRAY : FAM_COLOR;
+    int kinds[10], node_fams[10];
+    probe_uvc_nodes(uvc_list, uvc_count, kinds, node_fams);
     for (int i = 0; i < uvc_count; i++) {
-        CameraType t = TYPE_UNKNOWN;
-        int fams = 0;
-        if (probe_uvc_node(uvc_list[i], &t, &fams) != NODE_VIDEO) continue;  // metadata node
+        if (kinds[i] != NODE_VIDEO) continue;  // metadata node
+        const int fams = node_fams[i];
         if (!(fams & want_fam)) continue;
 
         // Never steal a node another camera already owns; the enumeration lists
@@ -3066,8 +3109,9 @@ const char* insight9_receive_get_hardware_type(void) {
     });
     if (!ok) return "unknown";
     uint8_t model = xu_params.hardware_model;
-    const char* models[] = {"Insight 9", "Insight 7", "Insight 3"};
-    if (model < 3) {
+    // Index = XU camera_params.hardware_model as the firmware reports it.
+    const char* models[] = {"Insight 9", "Insight 7", "Insight 3", "Insight 1"};
+    if (model < sizeof(models) / sizeof(models[0])) {
         result = models[model];
         return result.c_str();
     }

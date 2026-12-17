@@ -1113,7 +1113,8 @@ static void print_camera_info(int fd) {
     printf("  Bus: %s\n", cap.bus_info);
 }
 
-static int set_framerate(int fd, int framerate) {
+static int set_framerate(int fd, int framerate, int *actual_fps) {
+    if (actual_fps) *actual_fps = framerate;
     // A zero denominator is not a valid frame interval. Some nodes accept it
     // and quietly reset to their default, others reject it with EIO - which is
     // where the "[CAM][ERR] VIDIOC_S_PARM: Input/output error" at startup came
@@ -1139,7 +1140,33 @@ static int set_framerate(int fd, int framerate) {
         fprintf(stderr, "[CAM][ERR] VIDIOC_S_PARM: %s\n", strerror(errno));
         return -1;
     }
-    printf("[CAM] set framerate=%d fps\n", framerate);
+
+    // S_PARM can clamp the request to a supported interval; read the negotiated
+    // rate back instead of logging the requested one as if it took effect.
+    int negotiated = 0;
+    struct v4l2_streamparm check;
+    memset(&check, 0, sizeof(check));
+    check.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+    if (ioctl(fd, VIDIOC_G_PARM, &check) == 0 &&
+        check.parm.capture.timeperframe.numerator > 0 &&
+        check.parm.capture.timeperframe.denominator > 0) {
+        negotiated = (int)(check.parm.capture.timeperframe.denominator /
+                           check.parm.capture.timeperframe.numerator);
+    }
+    if (negotiated <= 0 &&
+        parm.parm.capture.timeperframe.numerator > 0 &&
+        parm.parm.capture.timeperframe.denominator > 0) {
+        negotiated = (int)(parm.parm.capture.timeperframe.denominator /
+                           parm.parm.capture.timeperframe.numerator);
+    }
+    if (negotiated <= 0) negotiated = framerate;
+
+    if (negotiated != framerate) {
+        fprintf(stderr, "[CAM][WARN] requested framerate=%d fps unsupported, clamped to %d fps\n",
+                framerate, negotiated);
+    }
+    printf("[CAM] set framerate=%d fps\n", negotiated);
+    if (actual_fps) *actual_fps = negotiated;
     return 0;
 }
 
@@ -1309,14 +1336,15 @@ static int init_capture(struct cam_ctx *ctx) {
                                           : g_ctx.config.rgb_config.fps;
     if (want_fps <= 0) want_fps = ctx->fps;
     if (want_fps > 0) {
-        set_framerate(ctx->fd, want_fps);
-        ctx->fps = want_fps;
+        int actual_fps = want_fps;
+        set_framerate(ctx->fd, want_fps, &actual_fps);
+        ctx->fps = actual_fps;
         // Same reason as the geometry write-back above: keep config in sync so
         // the next reopen restores this rate instead of starting from 0.
         video_config_t *fc = (place == PLACE_DEPTH) ? &g_ctx.config.depth_config
                            : (place == PLACE_GRAY)  ? &g_ctx.config.gray_config
                                                     : &g_ctx.config.rgb_config;
-        fc->fps = want_fps;
+        fc->fps = actual_fps;
     }
 
     struct v4l2_requestbuffers req;
@@ -2316,14 +2344,23 @@ int insight9_receive_init_default(void) {
             sc->height       = cur.fmt.pix.height;
             sc->pixel_format = fourccToPixelFormat(cur.fmt.pix.pixelformat);
 
+            int device_fps = 0;
             struct v4l2_streamparm parm;
             memset(&parm, 0, sizeof(parm));
             parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
             if (ioctl(fd, VIDIOC_G_PARM, &parm) == 0 &&
                 parm.parm.capture.timeperframe.numerator > 0 &&
                 parm.parm.capture.timeperframe.denominator > 0) {
-                sc->fps = (int)(parm.parm.capture.timeperframe.denominator /
-                                parm.parm.capture.timeperframe.numerator);
+                device_fps = (int)(parm.parm.capture.timeperframe.denominator /
+                                   parm.parm.capture.timeperframe.numerator);
+            }
+            if (sc->fps > 0) {
+                if (device_fps > 0 && device_fps != sc->fps) {
+                    printf("[CAM%d] device default fps=%d differs from configured fps=%d, "
+                           "keeping configured\n", i, device_fps, sc->fps);
+                }
+            } else if (device_fps > 0) {
+                sc->fps = device_fps;
             }
 
             g_ctx.cams[i].width  = sc->width;
@@ -2332,7 +2369,8 @@ int insight9_receive_init_default(void) {
             g_ctx.cams[i].fps    = sc->fps;
 
             printf("[CAM%d] device default %dx%d fmt=0x%x @%dfps\n",
-                   i, sc->width, sc->height, cur.fmt.pix.pixelformat, sc->fps);
+                   i, sc->width, sc->height, cur.fmt.pix.pixelformat,
+                   device_fps > 0 ? device_fps : sc->fps);
         }
 
         close(fd);

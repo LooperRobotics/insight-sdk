@@ -944,7 +944,20 @@ static int xu_candidate_order(int *out) {
 // Returns -1 when the metadata node exists but is not usable yet (the device is
 // still re-enumerating); the caller should back off and retry instead of
 // opening a half-formed pair. Returns 0 otherwise.
+static int refresh_video_device_path_locked(int cam_id);
+
+// Capture threads re-resolve in parallel after a re-enumeration; unserialised,
+// two of them could pick the same node because each compared against the
+// other's not-yet-updated path. Lock order: ctx->fd_lock -> g_bind_lock
+// (try_bind_cameras / unbind_all_cameras take g_bind_lock without fd_lock).
 static int refresh_video_device_path(int cam_id) {
+    pthread_mutex_lock(&g_bind_lock);
+    const int rc = refresh_video_device_path_locked(cam_id);
+    pthread_mutex_unlock(&g_bind_lock);
+    return rc;
+}
+
+static int refresh_video_device_path_locked(int cam_id) {
     // Not attached yet: nothing to refresh, try_bind_cameras() owns that case.
     if (!cam_bound[cam_id]) return 0;
     // Unclassified camera: never guess, just keep the path chosen at init.
@@ -964,10 +977,47 @@ static int refresh_video_device_path(int cam_id) {
     const int want_fam = (cam_id == 0) ? FAM_DEPTH : (cam_id == 1) ? FAM_GRAY : FAM_COLOR;
     int kinds[10], node_fams[10];
     probe_uvc_nodes(uvc_list, uvc_count, kinds, node_fams);
+    // Fewer usable video nodes than bound cameras = the device is still
+    // enumerating (a node not openable yet also hides the depth node the
+    // stereo node's GRAY family is inferred from, making the stereo node look
+    // like a pure colour node). Back off instead of matching a partial set.
+    {
+        int video_nodes = 0;
+        for (int i = 0; i < uvc_count; i++) if (kinds[i] == NODE_VIDEO) video_nodes++;
+        if (video_nodes < bound_camera_count()) {
+            fprintf(stderr, "[CAM%d] %d/%d video nodes ready, device still enumerating\n",
+                    cam_id, video_nodes, bound_camera_count());
+            return -1;
+        }
+    }
+    // "Can serve my role" alone is too loose once node numbers shift: the
+    // stereo node also offers MJPEG, every other camera's path is stale, so
+    // the colour camera grabbed the stereo node first, S_FMT'd 640x480 onto it
+    // (driver answered 640x960), and the gray camera then sat on a wrong
+    // metadata pair. Seen on Insight 1 when the node restarts and the device
+    // re-enumerates with different videoN numbers.
+    //   pass 0: a node whose family set is exactly what this camera bound to
+    //   pass 1: any node that can serve the role, except one whose family set
+    //           is exactly another bound camera's (that node is the other
+    //           camera's, it just has not been re-resolved yet)
+    const int my_fams = cam_families[cam_id];
+    for (int pass = 0; pass < 2; pass++)
     for (int i = 0; i < uvc_count; i++) {
         if (kinds[i] != NODE_VIDEO) continue;  // metadata node
         const int fams = node_fams[i];
         if (!(fams & want_fam)) continue;
+        if (pass == 0 && (my_fams == 0 || fams != my_fams)) continue;
+        if (pass == 1) {
+            if (my_fams != 0 && fams == my_fams) continue;  // already tried in pass 0
+            bool others = false;
+            for (int c = 0; c < CAM_NUM; c++) {
+                if (c != cam_id && cam_bound[c] && cam_families[c] == fams) {
+                    others = true;
+                    break;
+                }
+            }
+            if (others) continue;
+        }
 
         // Never steal a node another camera already owns; the enumeration lists
         // every node of the device, so an unguarded match would let two cameras
@@ -1954,7 +2004,7 @@ static void *capture_thread(void *arg) {
             // not the pre-refresh (possibly stale) path.
             if (refresh_video_device_path(ctx->cam_id) < 0) {
                 pthread_mutex_unlock(&ctx->fd_lock);
-                reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "metadata node not ready");
+                reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "device nodes not ready");
                 continue;
             }
             dev_path = g_ctx.video_devs[ctx->cam_id];

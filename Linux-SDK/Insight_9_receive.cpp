@@ -53,6 +53,28 @@
 #define DEPTH_MIN_STABLE_MS             3000    // must run this long before a reconnect counts as "recovered"
 #define XU_REOPEN_MIN_INTERVAL_MS       5000    // don't reopen XU more often than this
 
+// An open, streaming node that delivers no usable frame for this long is
+// treated as stalled and torn down for a reconnect. Without it a stream that
+// stops without an error (STREAMON succeeded but the device sends nothing,
+// or every buffer is rejected by the filters in capture_thread) sat in poll()
+// timeouts forever and never recovered.
+#define STREAM_STALL_MS                 5000
+
+// The device being absent or mid-enumeration is not a failure of ours: no
+// node is opened and no control transfer is sent, so there is no USB storm
+// to protect against. Poll for it at a short fixed interval instead of
+// growing the backoff - otherwise the burst of re-enumerations at power-up
+// (USB2 attach, SS lane flip, keepalive -> app hand-over) pushed the depth
+// camera's backoff to 12-24 s and the stream came up long after the device
+// was ready.
+#define DEVICE_ABSENT_POLL_MS           500
+#define DEVICE_ENUM_POLL_MS             300
+#define DEVICE_ENUM_MAX_POLLS           20     // then fall back to the normal backoff
+
+// refresh_video_device_path() results besides 0 (path resolved/kept)
+#define REFRESH_NOT_READY  (-1)   // device present but nodes still enumerating
+#define REFRESH_ABSENT     (-2)   // no node of this VID/PID at all
+
 sdk_ctx_t g_ctx{};
 // TYPE_UNKNOWN must stay 0: cam_type[] is a zero-initialised global, and an
 // unclassified camera must never match a node during hot-plug re-detection.
@@ -966,8 +988,7 @@ static int refresh_video_device_path_locked(int cam_id) {
     char uvc_list[10][MAX_PATH];
     int uvc_count = find_uvc_devices_by_vid_pid(VENDOR_ID, PRODUCT_ID, uvc_list, 10);
     if (uvc_count <= 0) {
-        fprintf(stderr, "[CAM%d] No UVC devices found\n", cam_id);
-        return 0;
+        return REFRESH_ABSENT;
     }
 
     // Match on "this node can serve my role", not "this node's preferred role
@@ -987,7 +1008,7 @@ static int refresh_video_device_path_locked(int cam_id) {
         if (video_nodes < bound_camera_count()) {
             fprintf(stderr, "[CAM%d] %d/%d video nodes ready, device still enumerating\n",
                     cam_id, video_nodes, bound_camera_count());
-            return -1;
+            return REFRESH_NOT_READY;
         }
     }
     // "Can serve my role" alone is too loose once node numbers shift: the
@@ -1039,7 +1060,7 @@ static int refresh_video_device_path_locked(int cam_id) {
         int meta_state = find_meta_sibling(uvc_list[i], meta);
         if (meta_state == META_PENDING) {
             fprintf(stderr, "[CAM%d] %s: metadata node not ready yet\n", cam_id, uvc_list[i]);
-            return -1;
+            return REFRESH_NOT_READY;
         }
         if (meta_state == META_NONE) meta[0] = '\0';
         if (strcmp(meta, g_ctx.metadata_devs[cam_id]) != 0) {
@@ -1921,6 +1942,13 @@ static void *capture_thread(void *arg) {
     bool pending_fail_reset = false;
     struct timespec connect_ts = {0, 0};
 
+    // Stall detection: time of the last frame handed to the callback (or of
+    // the (re)open), plus why buffers were dropped since then, so a stall
+    // report says whether frames were arriving at all.
+    struct timespec last_frame_ts = {0, 0};
+    unsigned long stall_dq = 0, stall_err = 0, stall_no_ts = 0, stall_dup = 0;
+    clock_gettime(CLOCK_MONOTONIC, &last_frame_ts);
+
     printf("[CAM%d] capture thread started, dev=%s meta=%s\n",
            ctx->cam_id,
            g_ctx.video_devs[ctx->cam_id][0] ? g_ctx.video_devs[ctx->cam_id] : "(pending)",
@@ -1931,6 +1959,9 @@ static void *capture_thread(void *arg) {
     // The first successful open is startup, not a reconnect; see the XU rebind
     // check further down.
     bool first_open = true;
+    // Device-absent / still-enumerating bookkeeping (see DEVICE_ABSENT_POLL_MS).
+    bool absent_reported = false;
+    int enum_polls = 0;
 
     while (g_ctx.running) {
         if (!g_ctx.cam_running[ctx->cam_id]) {
@@ -2002,11 +2033,36 @@ static void *capture_thread(void *arg) {
 
             // Resolve paths first so the log shows what is actually opened,
             // not the pre-refresh (possibly stale) path.
-            if (refresh_video_device_path(ctx->cam_id) < 0) {
+            const int refresh_rc = refresh_video_device_path(ctx->cam_id);
+            if (refresh_rc == REFRESH_ABSENT) {
                 pthread_mutex_unlock(&ctx->fd_lock);
-                reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "device nodes not ready");
+                if (!absent_reported) {
+                    fprintf(stderr, "[CAM%d] device not present, waiting for it to reappear\n",
+                            ctx->cam_id);
+                    absent_reported = true;
+                }
+                // A device that went away is not failing; when it comes back it
+                // is a fresh USB instance and starts from the base delay.
+                reconnect_fails = 0;
+                pending_fail_reset = false;
+                enum_polls = 0;
+                interruptible_sleep_ms(DEVICE_ABSENT_POLL_MS, &g_ctx.cam_running[ctx->cam_id]);
                 continue;
             }
+            if (absent_reported) {
+                printf("[CAM%d] device present again\n", ctx->cam_id);
+                absent_reported = false;
+            }
+            if (refresh_rc < 0) {
+                pthread_mutex_unlock(&ctx->fd_lock);
+                if (++enum_polls <= DEVICE_ENUM_MAX_POLLS) {
+                    interruptible_sleep_ms(DEVICE_ENUM_POLL_MS, &g_ctx.cam_running[ctx->cam_id]);
+                } else {
+                    reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "device nodes not ready");
+                }
+                continue;
+            }
+            enum_polls = 0;
             dev_path = g_ctx.video_devs[ctx->cam_id];
             printf("[CAM%d] device not open, opening %s (meta %s)\n", ctx->cam_id, dev_path,
                    g_ctx.metadata_devs[ctx->cam_id][0] ? g_ctx.metadata_devs[ctx->cam_id] : "none");
@@ -2046,15 +2102,22 @@ static void *capture_thread(void *arg) {
             printf("[CAM%d] reopening %s\n", ctx->cam_id, dev_path);
             ctx->fd = open(dev_path, O_RDWR);
             if (ctx->fd < 0) {
-                fprintf(stderr, "[CAM%d][ERR] open failed: %s, retry in 1s\n",
-                        ctx->cam_id, strerror(errno));
+                const int open_errno = errno;
+                fprintf(stderr, "[CAM%d][ERR] open failed: %s\n",
+                        ctx->cam_id, strerror(open_errno));
                 stop_metadata_capture(ctx->meta_fd);
                 close(ctx->meta_fd);
                 ctx->meta_fd = -1;
                 free_buffer_array(&ctx->meta_buffers, &ctx->meta_buffer_count);
                 pthread_mutex_unlock(&ctx->fd_lock);
                 pending_fail_reset = false;  // invalidate any stale probation timer
-                reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "open failed");
+                if (open_errno == ENOENT || open_errno == ENODEV) {
+                    // Node vanished between refresh and open: the device is
+                    // re-enumerating, not refusing us.
+                    interruptible_sleep_ms(DEVICE_ENUM_POLL_MS, &g_ctx.cam_running[ctx->cam_id]);
+                } else {
+                    reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "open failed");
+                }
                 continue;
             }
             if (init_capture(ctx) < 0) {
@@ -2120,9 +2183,30 @@ static void *capture_thread(void *arg) {
             }
             first_open = false;
             frame_count = 0;
+            clock_gettime(CLOCK_MONOTONIC, &last_frame_ts);
+            stall_dq = stall_err = stall_no_ts = stall_dup = 0;
         }
 
         if (!g_ctx.running) break;
+
+        {
+            struct timespec now;
+            clock_gettime(CLOCK_MONOTONIC, &now);
+            double idle_ms = (now.tv_sec - last_frame_ts.tv_sec) * 1000.0 +
+                             (now.tv_nsec - last_frame_ts.tv_nsec) / 1e6;
+            if (idle_ms >= STREAM_STALL_MS) {
+                fprintf(stderr,
+                        "[CAM%d][WARN] no frame delivered for %.1fs on %s "
+                        "(dequeued=%lu, dropped: error=%lu no_timestamp=%lu duplicate=%lu), "
+                        "restarting stream\n",
+                        ctx->cam_id, idle_ms / 1000.0, dev_path ? dev_path : "?",
+                        stall_dq, stall_err, stall_no_ts, stall_dup);
+                pending_fail_reset = false;  // invalidate any stale probation timer
+                safe_cleanup_camera(ctx);
+                reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "stream stalled");
+                continue;
+            }
+        }
         int ret = poll(&fds, 1, 200);
         if (ret < 0) {
             if (errno == EINTR){
@@ -2155,15 +2239,21 @@ static void *capture_thread(void *arg) {
                 fprintf(stderr, "[CAM%d][WARN] device removed, waiting for reconnect\n", ctx->cam_id);
                 safe_cleanup_camera(ctx);
                 pending_fail_reset = false;  // invalidate any stale probation timer
-                reconnect_backoff_apply_for_cam(ctx, &reconnect_fails, "DQBUF reset");
+                // Removal is not a failure of the stream: no backoff growth,
+                // just poll for the device (see DEVICE_ABSENT_POLL_MS).
+                reconnect_fails = 0;
+                interruptible_sleep_ms(DEVICE_ABSENT_POLL_MS, &g_ctx.cam_running[ctx->cam_id]);
                 continue;
             }
             fprintf(stderr, "[CAM%d][ERR] VIDIOC_DQBUF: %s\n", ctx->cam_id, strerror(errno));
             continue;
         }
 
+        stall_dq++;
+
         // Filter 1: skip buffers the driver flagged as errored (incomplete USB transfer).
         if (buf.flags & V4L2_BUF_FLAG_ERROR) {
+            stall_err++;
             if (ioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0) {
                 fprintf(stderr, "[CAM%d][ERR] VIDIOC_QBUF: %s\n", ctx->cam_id, strerror(errno));
                 pending_fail_reset = false;  // invalidate any stale probation timer
@@ -2197,6 +2287,7 @@ static void *capture_thread(void *arg) {
 
         // Filter 2: drop buffers until matching UVC metadata provides a usable timestamp.
         if (timestamp == 0) {
+            stall_no_ts++;
             if (ioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0) {
                 fprintf(stderr, "[CAM%d][ERR] VIDIOC_QBUF: %s\n", ctx->cam_id, strerror(errno));
                 pending_fail_reset = false;  // invalidate any stale probation timer
@@ -2208,6 +2299,7 @@ static void *capture_thread(void *arg) {
         // Filter 3: drop duplicates — the UVC driver can redeliver the same buffer
         // when the host polls faster than the sender produces new frames.
         if (timestamp == ctx->last_timestamp) {
+            stall_dup++;
             if (ioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0) {
                 fprintf(stderr, "[CAM%d][ERR] VIDIOC_QBUF: %s\n", ctx->cam_id, strerror(errno));
                 pending_fail_reset = false;  // invalidate any stale probation timer
@@ -2228,6 +2320,8 @@ static void *capture_thread(void *arg) {
         }
 
         frame_count++;
+        clock_gettime(CLOCK_MONOTONIC, &last_frame_ts);
+        stall_dq = stall_err = stall_no_ts = stall_dup = 0;
 
         if (ioctl(ctx->fd, VIDIOC_QBUF, &buf) < 0) {
             fprintf(stderr, "[CAM%d][ERR] VIDIOC_QBUF: %s\n", ctx->cam_id, strerror(errno));

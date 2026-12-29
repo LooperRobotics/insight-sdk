@@ -123,6 +123,25 @@ static bool g_calib_ready = false;
 static camera_calib g_left_calib;
 static camera_calib g_rgb_calib;
 
+// ==================== Per-device settings ====================
+// Which IMG[n] lines the 1/s stats block prints. Atomic because the image
+// callback (SDK capture threads) reads it while main() applies the profile
+// once the hardware type is known.
+static std::atomic<bool> g_print_img[3] = {{true}, {true}, {true}};
+
+// Insight 1 settings: it has no dedicated RGB camera, so the IMG[2] stream is
+// not part of the product and is left out of the image stats.
+static void apply_insight1_settings(void) {
+    g_print_img[INSIGHT9_CAM_RGB].store(false);
+}
+
+static void apply_device_settings(const char *hw_type) {
+    if (hw_type && strcmp(hw_type, "Insight 1") == 0) {
+        printf("Applying Insight 1 settings\n");
+        apply_insight1_settings();
+    }
+}
+
 static void reset_img_stats(void) {
     for (int i = 0; i < 3; i++) {
         g_stats[i].cb_count = 0;
@@ -162,6 +181,10 @@ static const char *image_format_to_string(unsigned int format) {
             return "Z16";
         case V4L2_PIX_FMT_Y8I:
             return "Y8I";
+        case V4L2_PIX_FMT_NV12:
+            return "NV12";
+        case V4L2_PIX_FMT_YVYU:
+            return "YVYU";
         default:
             return "UNKNOWN";
     }
@@ -205,6 +228,7 @@ static int take_img_stats_locked(struct cam_stats out[3], double *elapsed_out) {
 static void print_img_stats(const struct cam_stats stats[3], double elapsed) {
     printf("\n========= Image Callbacks : 1/s =========\n");
     for (int i = 0; i < 3; i++) {
+        if (!g_print_img[i].load(std::memory_order_relaxed)) continue;
         const struct cam_stats *cs = &stats[i];
         printf("IMG[%d]: fps=%.1f ts=%lu size=%zu %dx%d format=0x%x %s\n",
                i,
@@ -590,6 +614,9 @@ int main(int argc, char **argv) {
         insight9_receive_cleanup();
         return -1;
     }
+
+    // Device-specific settings, keyed on the hardware type the firmware reports.
+    apply_device_settings(insight9_receive_get_hardware_type());
 
     printf("\n================ Extension Unit Control Test ================\n");
     printf("\n---------------- camera params control ----------------\n");

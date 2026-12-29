@@ -776,6 +776,38 @@ static video_config_t resolveDepthConfig(const std::string& path) {
     return requested;
 }
 
+// Pick the stereo (gray) mode for opening the composite function: gray_config
+// as configured, otherwise the stereo interface's default mode. An Insight 1
+// stereo interface offers only stacked MJPEG, so a Y8I/GREY request (e.g. the
+// SUB_* defaults) would otherwise take the whole composite function down.
+static video_config_t resolveGrayConfig(const std::string& path) {
+    const video_config_t requested = g_ctx.config.gray_config;
+    if (functionOffers(path, requested)) return requested;
+
+    auto dev = insight9::UsbDevice::acquire(VENDOR_ID, PRODUCT_ID);
+    const insight9::UvcFunction* fn = dev ? dev->findFunction(path) : nullptr;
+    if (!fn) return requested;
+    const insight9::UvcStreamingInterface* depthVs = nullptr;
+    for (const auto& vs : fn->streams) {
+        if (vs.offers(PixelFormat::Z16)) { depthVs = &vs; break; }
+    }
+    for (const auto& vs : fn->streams) {
+        if (&vs == depthVs) continue;
+        const DeviceCapability def = vs.defaultCapability();
+        if (!def.valid) break;
+        video_config_t g = requested;
+        g.width = def.width;
+        g.height = def.height;
+        g.fps = def.fps;
+        g.pixel_format = def.format;
+        SDK_LOG_WARN("[SDK] Gray %dx%d@%d fmt=%d is not supported; using the stereo default %dx%d@%d fmt=%d",
+                     requested.width, requested.height, requested.fps, (int)requested.pixel_format,
+                     g.width, g.height, g.fps, (int)g.pixel_format);
+        return g;
+    }
+    return requested;
+}
+
 static UvcSource* createVideoSource(int uvcId, const std::string& path) {
     UvcSource* src = new (std::nothrow) UvcSource();
     if (!src) return nullptr;
@@ -786,7 +818,7 @@ static UvcSource* createVideoSource(int uvcId, const std::string& path) {
                            g_ctx.config.rgb_config.width, g_ctx.config.rgb_config.height,
                            g_ctx.config.rgb_config.pixel_format, g_ctx.config.rgb_config.fps);
     } else {
-        const video_config_t gray = g_ctx.config.gray_config;
+        const video_config_t gray = resolveGrayConfig(path);
         const video_config_t depth = resolveDepthConfig(path);
         SDK_LOG_INFO("[SDK] Opening Composite UVC %d: Depth %dx%d@%d fmt=%d, Gray %dx%d@%d fmt=%d",
                      uvcId, depth.width, depth.height, depth.fps, (int)depth.pixel_format,
@@ -798,6 +830,7 @@ static UvcSource* createVideoSource(int uvcId, const std::string& path) {
         if (opened) {
             // Report the mode actually in use through get_camera_config().
             g_ctx.config.depth_config = depth;
+            g_ctx.config.gray_config = gray;
             g_lastGoodDepth = depth;
             g_hasLastGoodDepth = true;
         }
@@ -2174,8 +2207,9 @@ const char* insight9_receive_get_hardware_type() {
     camera_params params;
     params.hardware_model = 0xFF;
     if (insight9_receive_get_camera_params(&params) == 0) {
-        const char* models[] = {"Insight 9", "Insight 7", "Insight 3"};
-        if (params.hardware_model < 3) {
+        // Index = XU camera_params.hardware_model as the firmware reports it.
+        const char* models[] = {"Insight 9", "Insight 7", "Insight 3", "Insight 1"};
+        if (params.hardware_model < sizeof(models) / sizeof(models[0])) {
             result = models[params.hardware_model];
             return result.c_str();
         }

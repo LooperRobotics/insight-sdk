@@ -900,8 +900,17 @@ private:
                 return false;
         }
 
+        // Exact match first. When the stream does not offer the requested
+        // mode, fall back instead of failing the whole function: an Insight 1
+        // stereo interface offers only stacked MJPEG (no Y8I), and its depth
+        // stream does not share the stereo size. Fallback order:
+        //   1. requested format + fps, any size
+        //   2. requested size + fps, any format
+        //   3. the stream's default (first native) media type
+        // The mode actually selected is what streamFormat_/Width/Height report.
         IMFMediaType* bestType = nullptr;
         DWORD index = 0;
+        long sameFmtIdx = -1, sameSizeIdx = -1, sameSizeMjpegIdx = -1;
 
         while (true)
         {
@@ -929,18 +938,54 @@ private:
             SDK_LOG_DEBUG("[Stream%u] [%02u] %ux%u %u/%u %s\n", streamIndex, index, w, h, num, den, fourcc);
 
             double rate = den ? (double)num / den : 0.0;
-            if (IsEqualGUID(subtype, targetSubtype) && w == (UINT32)width && h == (UINT32)height && fabs(rate - fps) < 0.1) {
+            const bool fmtOk = IsEqualGUID(subtype, targetSubtype);
+            const bool sizeOk = w == (UINT32)width && h == (UINT32)height;
+            const bool fpsOk = fabs(rate - fps) < 0.1;
+            if (fmtOk && sizeOk && fpsOk) {
                 bestType = type;
                 break;
             }
+            if (fmtOk && fpsOk && sameFmtIdx < 0) sameFmtIdx = (long)index;
+            if (sizeOk && fpsOk && sameSizeIdx < 0) sameSizeIdx = (long)index;
+            // Windows lists frame-server NV12 decodes of an MJPEG stream ahead
+            // of the native MJPEG types; prefer what the device actually sends.
+            if (sizeOk && fpsOk && sameSizeMjpegIdx < 0 && IsEqualGUID(subtype, MFVideoFormat_MJPG))
+                sameSizeMjpegIdx = (long)index;
 
             type->Release();
             ++index;
         }
 
+        bool fallback = false;
+        if (bestType == nullptr && index > 0) {
+            const DWORD pick = sameFmtIdx >= 0 ? (DWORD)sameFmtIdx
+                             : sameSizeMjpegIdx >= 0 ? (DWORD)sameSizeMjpegIdx
+                             : sameSizeIdx >= 0 ? (DWORD)sameSizeIdx : 0;
+            if (SUCCEEDED(sourceReader_->GetNativeMediaType(streamIndex, pick, &bestType))) {
+                fallback = true;
+            } else {
+                bestType = nullptr;
+            }
+        }
+
         if(bestType==nullptr) {
             SDK_LOG_ERROR("Cannot find media type for stream %u\n", streamIndex);
             return false;
+        }
+
+        if (fallback) {
+            GUID subtype = GUID_NULL;
+            UINT32 w = 0, h = 0, num = 0, den = 1;
+            bestType->GetGUID(MF_MT_SUBTYPE, &subtype);
+            MFGetAttributeSize(bestType, MF_MT_FRAME_SIZE, &w, &h);
+            MFGetAttributeRatio(bestType, MF_MT_FRAME_RATE, &num, &den);
+            const PixelFormat actual = guidToPixelFormat(subtype);
+            SDK_LOG_WARN("[Stream%u] %dx%d@%d fmt=%d not offered; using %ux%u@%u fmt=%d",
+                         streamIndex, width, height, fps, (int)fmt, w, h,
+                         den ? num / den : 0, (int)actual);
+            if (actual != PixelFormat::Unknown) fmt = actual;
+            width = (int)w;
+            height = (int)h;
         }
 
         HRESULT hr = sourceReader_->SetCurrentMediaType(streamIndex, nullptr, bestType);
@@ -1693,6 +1738,17 @@ static bool probeDeviceCapabilities(const std::string& devicePath, int deviceInd
         if (probeSource->getAllCapabilities(1, grayCaps)) {
             if (!grayCaps.empty()) {
                 caps.gray_default = grayCaps[0];
+                // A stereo interface that sends MJPEG (Insight 1: stacked
+                // eyes) also shows up with frame-server NV12 decodes listed
+                // first; default to the native MJPEG mode of the same size.
+                for (const auto& c : grayCaps) {
+                    if (c.valid && c.format == PixelFormat::MJPEG &&
+                        c.width == grayCaps[0].width && c.height == grayCaps[0].height &&
+                        c.fps == grayCaps[0].fps) {
+                        caps.gray_default = c;
+                        break;
+                    }
+                }
             }
             sortCapabilities(grayCaps);
             caps.gray_capabilities = grayCaps;
@@ -3781,8 +3837,9 @@ const char* insight9_receive_get_hardware_type() {
     camera_params params;
     params.hardware_model = 0xFF;
     if (insight9_receive_get_camera_params(&params) == 0) {
-        const char* models[] = {"Insight 9", "Insight 7", "Insight 3"};
-        if (params.hardware_model < 3) {
+        // Index = XU camera_params.hardware_model as the firmware reports it.
+        const char* models[] = {"Insight 9", "Insight 7", "Insight 3", "Insight 1"};
+        if (params.hardware_model < sizeof(models) / sizeof(models[0])) {
             result = models[params.hardware_model];
             return result.c_str();
         }
